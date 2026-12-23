@@ -16,6 +16,8 @@ class _PreviewScreenState extends State<PreviewScreen> {
   VideoPlayerController? _videoController;
   bool _isPlaying = false;
   bool _initialized = false;
+  String? _videoError;
+  int _imageReloadKey = 0;
 
   @override
   void initState() {
@@ -24,16 +26,30 @@ class _PreviewScreenState extends State<PreviewScreen> {
   }
 
   Future<void> _initVideo() async {
-    final controller = VideoPlayerController.file(File(widget.filePath));
-    _videoController = controller;
-    await controller.initialize();
-    await controller.play();
-    setState(() { _initialized = true; _isPlaying = true; });
-    controller.addListener(() {
-      if (mounted && controller.value.position >= controller.value.duration) {
-        setState(() => _isPlaying = false);
+    try {
+      final file = File(widget.filePath);
+      if (!file.existsSync() || file.lengthSync() == 0) {
+        if (mounted) {
+          setState(() => _videoError = 'File video không tồn tại hoặc bị rỗng (0 byte).');
+        }
+        return;
       }
-    });
+      final controller = VideoPlayerController.file(file);
+      _videoController = controller;
+      await controller.initialize();
+      await controller.play();
+      if (!mounted) return;
+      setState(() { _initialized = true; _isPlaying = true; _videoError = null; });
+      controller.addListener(() {
+        if (mounted && controller.value.position >= controller.value.duration) {
+          setState(() => _isPlaying = false);
+        }
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() => _videoError = 'Không thể phát video preview: $e');
+      }
+    }
   }
 
   @override
@@ -81,6 +97,9 @@ class _PreviewScreenState extends State<PreviewScreen> {
   }
 
   Widget _buildVideoPlayer() {
+    if (_videoError != null) {
+      return _buildPreviewError(_videoError!);
+    }
     final ctrl = _videoController;
     if (ctrl == null || !_initialized) {
       return const CircularProgressIndicator(color: Color(0xFFFFD700));
@@ -100,8 +119,72 @@ class _PreviewScreenState extends State<PreviewScreen> {
   }
 
   Widget _buildImage() {
+    final file = File(widget.filePath);
+    if (!file.existsSync() || file.lengthSync() == 0) {
+      return _buildPreviewError(
+        'Không thể hiển thị ảnh preview.\nFile ảnh không tồn tại hoặc dữ liệu từ camera bị rỗng (0 byte).',
+      );
+    }
     return InteractiveViewer(
-      child: Image.file(File(widget.filePath), fit: BoxFit.contain),
+      child: Image.file(
+        file,
+        key: ValueKey('${widget.filePath}_$_imageReloadKey'),
+        fit: BoxFit.contain,
+        gaplessPlayback: true,
+        errorBuilder: (context, error, stackTrace) {
+          return _buildPreviewError(
+            'Không thể hiển thị ảnh preview do lỗi giải mã hoặc phần cứng.\nChi tiết: $error',
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildPreviewError(String message) {
+    return Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.broken_image_outlined, color: Colors.redAccent, size: 56),
+          const SizedBox(height: 14),
+          const Text(
+            'Lỗi hiển thị ảnh preview',
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: 17,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            message,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.white70, fontSize: 13),
+          ),
+          const SizedBox(height: 18),
+          ElevatedButton.icon(
+            onPressed: () {
+              if (widget.isVideo) {
+                setState(() {
+                  _videoError = null;
+                  _initialized = false;
+                });
+                _initVideo();
+              } else {
+                FileImage(File(widget.filePath)).evict();
+                setState(() => _imageReloadKey++);
+              }
+            },
+            icon: const Icon(Icons.refresh),
+            label: const Text('Thử tải lại'),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFFFD700),
+              foregroundColor: Colors.black,
+            ),
+          ),
+        ],
+      ),
     );
   }
 

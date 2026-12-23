@@ -106,6 +106,7 @@ class _CameraScreenState extends State<CameraScreen>
 
   // ── Trạng thái UI ─────────────────────────────────────────────────────────────────
   bool _isInitializing = true; // Đang khởi tạo camera hay không
+  String? _cameraError; // Thông báo lỗi phần cứng / khởi tạo camera khi không hiển thị được preview
   bool _showSettings = false; // Hiển thị panel cài đặt hay không
   bool _showGrid = false; // Hiển thị lưới 9 ô hay không
   bool _showFilterBar = false; // Hiển thị thanh filter hay không
@@ -126,6 +127,7 @@ class _CameraScreenState extends State<CameraScreen>
   String? _sdcardRootPath; // Đường dẫn gốc SD card
   String? _cachedPhotoSaveDir; // Cache đường dẫn lưu ảnh để tăng tốc độ chụp burst
   String? _cachedVideoSaveDir; // Cache đường dẫn lưu video
+  bool _storageCheckedOnStartup = false; // Đảm bảo chỉ kiểm tra & thông báo dung lượng 1 lần khi mở app
 
   /// Xóa cache đường dẫn lưu file khi đổi cấu hình lưu trữ
   void _clearSaveDirCache() {
@@ -249,7 +251,6 @@ class _CameraScreenState extends State<CameraScreen>
     _fetchDeviceInfo(); // Lấy thông tin thiết bị thực tế để ghi Make & Model vào EXIF
     _prefsLoadedFuture = _loadSavedPreferences(); // Khôi phục các cài đặt đã lưu của người dùng
     _requestPermissions(); // Yêu cầu quyền truy cập camera, microphone, storage
-    _detectSdCard(); // Phát hiện thẻ SD card
     // Khởi động GPS stream sau khi đã xin quyền location (gọi sau _requestPermissions)
     // _initGps() sẽ được gọi bên trong _requestPermissions() sau khi có đủ quyền
   }
@@ -494,6 +495,113 @@ class _CameraScreenState extends State<CameraScreen>
     _clearSaveDirCache();
   }
 
+  // ── Kiểm tra dung lượng bộ nhớ & SD/MicroSD khi mở app lần đầu ────────────
+  static const int _lowStorageThresholdBytes = 500 * 1024 * 1024; // 500 MB
+
+  Future<({int availableBytes, int totalBytes})?> _queryStorageSpace(String? targetPath) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final res = await _mediaScannerChannel.invokeMapMethod<String, dynamic>(
+        'getStorageSpace',
+        {'path': targetPath},
+      );
+      if (res == null) return null;
+      final avail = (res['availableBytes'] as num?)?.toInt();
+      final total = (res['totalBytes'] as num?)?.toInt();
+      if (avail == null || total == null) return null;
+      return (availableBytes: avail, totalBytes: total);
+    } catch (e) {
+      debugPrint('Query storage space error ($targetPath): $e');
+      return null;
+    }
+  }
+
+  String _formatStorageBytes(int bytes) {
+    if (bytes >= 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
+    }
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(0)} MB';
+  }
+
+  /// Quét, kiểm tra dung lượng bộ nhớ trong & thẻ SD/MicroSD và chuẩn bị thư mục lưu trữ
+  Future<void> _checkAndPrepareStorageOnStartup() async {
+    if (!Platform.isAndroid || _storageCheckedOnStartup) return;
+    _storageCheckedOnStartup = true;
+
+    try {
+      // 1. Kiểm tra dung lượng bộ nhớ trong (Internal Storage)
+      final internalSpace = await _queryStorageSpace('/storage/emulated/0') ??
+          await _queryStorageSpace(null);
+
+      // 2. Kiểm tra dung lượng thẻ nhớ SD/MicroSD nếu có
+      ({int availableBytes, int totalBytes})? sdSpace;
+      if (_sdcardAvailable) {
+        sdSpace = await _queryStorageSpace(_sdcardRootPath ?? _sdcardAppPath);
+      }
+
+      // 3. Chuẩn bị trước thư mục lưu ảnh/video để tránh crash khi chụp/quay
+      bool sdFallbackOccurred = false;
+      try {
+        await _getSaveDir(false);
+        await _getSaveDir(true);
+      } catch (e) {
+        debugPrint('Prepare save dir error: $e');
+        if (_storageLocation == StorageLocation.sdcard) {
+          sdFallbackOccurred = true;
+          if (mounted) {
+            setState(() => _storageLocation = StorageLocation.phone);
+          }
+          _savePreference('pref_storage_location', StorageLocation.phone.index);
+          _clearSaveDirCache();
+          try {
+            await _getSaveDir(false);
+            await _getSaveDir(true);
+          } catch (_) {}
+        }
+      }
+
+      if (!mounted) return;
+
+      // 4. Đánh giá dung lượng và hiển thị thông báo rõ ràng
+      final usingSd = _storageLocation == StorageLocation.sdcard && sdSpace != null;
+      final activeSpace = usingSd ? sdSpace : internalSpace;
+      final activeLabel = usingSd ? 'thẻ nhớ SD/MicroSD' : 'bộ nhớ máy';
+
+      if (sdFallbackOccurred) {
+        final machineFree = internalSpace != null
+            ? _formatStorageBytes(internalSpace.availableBytes)
+            : 'không rõ';
+        _showSnackbar(
+          '⚠️ Không thể truy cập thẻ SD/MicroSD, đã chuyển về bộ nhớ máy (còn $machineFree).',
+          Colors.orange,
+          duration: const Duration(seconds: 4),
+        );
+        return;
+      }
+
+      if (activeSpace != null && activeSpace.availableBytes < _lowStorageThresholdBytes) {
+        final freeStr = _formatStorageBytes(activeSpace.availableBytes);
+        _showSnackbar(
+          '⚠️ Thiếu bộ nhớ cần chú ý! $activeLabel chỉ còn $freeStr trống. Hãy dọn dẹp để tránh lỗi khi chụp/quay.',
+          Colors.deepOrange,
+          duration: const Duration(seconds: 5),
+        );
+      } else if (internalSpace != null) {
+        final phoneStr = _formatStorageBytes(internalSpace.availableBytes);
+        final sdStr = sdSpace != null
+            ? ' · SD còn ${_formatStorageBytes(sdSpace.availableBytes)}'
+            : '';
+        _showSnackbar(
+          '✅ Đủ bộ nhớ để hoạt động tốt (Máy còn $phoneStr$sdStr)',
+          Colors.green,
+          duration: const Duration(seconds: 3),
+        );
+      }
+    } catch (e) {
+      debugPrint('Startup storage check error: $e');
+    }
+  }
+
   // ── Yêu cầu quyền truy cập ──────────────────────────────────────────────────────────────
   /// Yêu cầu các quyền cần thiết: camera, microphone, storage, photos, videos, manage external storage, location
   Future<void> _requestPermissions() async {
@@ -516,7 +624,8 @@ class _CameraScreenState extends State<CameraScreen>
         await _prefsLoadedFuture; // Đảm bảo khôi phục toàn bộ cấu hình trước khi khởi tạo camera
       }
       _initCamera(); // Nếu có đủ quyền, khởi tạo camera
-      _detectSdCard(); // Phát hiện SD card
+      await _detectSdCard(); // Quét & phát hiện thẻ SD/MicroSD
+      await _checkAndPrepareStorageOnStartup(); // Kiểm tra dung lượng & chuẩn bị thư mục lưu trữ trước khi chạy
       // Khởi động GPS sau khi đã xin quyền location
       _initGps();
     } else {
@@ -776,12 +885,38 @@ class _CameraScreenState extends State<CameraScreen>
 
 
 
+  /// Định dạng thông báo lỗi phần cứng camera dễ hiểu cho người dùng
+  String _formatCameraHardwareError(Object error) {
+    if (error is CameraException) {
+      final code = error.code.toLowerCase();
+      if (code.contains('accessdenied') || code.contains('permission')) {
+        return 'Quyền truy cập camera bị từ chối hoặc chưa được cấp.';
+      }
+      if (code.contains('inuse') || code.contains('maxcameras')) {
+        return 'Camera đang được sử dụng bởi ứng dụng khác.';
+      }
+      if (code.contains('disconnected')) {
+        return 'Mất kết nối với cảm biến phần cứng camera.';
+      }
+      return 'Lỗi phần cứng camera (${error.code}): ${error.description ?? "Không thể hiển thị ảnh preview."}';
+    }
+    return 'Không thể hiển thị ảnh preview từ phần cứng camera: $error';
+  }
+
   // ── Khởi tạo camera ───────────────────────────────────────────────────────────────
   /// Khởi tạo camera controller với các thông số và khả năng zoom
   Future<void> _initCamera() async {
     if (widget.cameras.isEmpty) {
-      setState(() => _isInitializing = false);
+      setState(() {
+        _isInitializing = false;
+        _cameraError = 'Không tìm thấy phần cứng camera trên thiết bị.';
+      });
       return;
+    }
+    if (mounted) {
+      setState(() {
+        _cameraError = null;
+      });
     }
     await _controller?.dispose(); // Giải phóng controller cũ nếu có
 
@@ -792,6 +927,15 @@ class _CameraScreenState extends State<CameraScreen>
       imageFormatGroup: ImageFormatGroup.jpeg, // Định dạng ảnh JPEG
     );
     _controller = controller;
+    controller.addListener(() {
+      if (!mounted) return;
+      if (controller.value.hasError && _cameraError == null) {
+        setState(() {
+          _cameraError =
+              'Lỗi phần cứng camera: ${controller.value.errorDescription ?? "Không thể hiển thị ảnh preview."}';
+        });
+      }
+    });
 
     try {
       await controller.initialize(); // Khởi tạo camera
@@ -832,11 +976,18 @@ class _CameraScreenState extends State<CameraScreen>
     } on CameraException catch (e) {
       debugPrint('Camera init error: $e');
       if (mounted) {
-        setState(() => _isInitializing = false);
-        // Nếu chế độ tự động chụp/quay liên hoàn đang bật, bắt đầu đếm ngược 10 giây
-        if (_autoCycleEnabled && !_isRecording && !_isBursting) {
-          _startAutoCycleCountdown();
-        }
+        setState(() {
+          _isInitializing = false;
+          _cameraError = _formatCameraHardwareError(e);
+        });
+      }
+    } catch (e) {
+      debugPrint('Camera init unexpected error: $e');
+      if (mounted) {
+        setState(() {
+          _isInitializing = false;
+          _cameraError = _formatCameraHardwareError(e);
+        });
       }
     }
   }
@@ -1208,16 +1359,25 @@ class _CameraScreenState extends State<CameraScreen>
     // Lật ảnh chụp: NGƯỢC với setting để khử lật tự động của camera hardware
     final applyMirror = _isFrontCamera && !_mirrorFrontCamera;
 
+    // Kiểm tra file nguồn từ camera có hợp lệ trước khi xử lý
+    final srcFile = File(sourcePath);
+    if (!srcFile.existsSync() || srcFile.lengthSync() == 0) {
+      throw Exception('Dữ liệu ảnh từ cảm biến camera bị rỗng (0 byte).');
+    }
+
     // Nếu không có hiệu ứng nào, chỉ copy file (JPEG gốc từ camera giữ nguyên)
     if (!applyHdr && !applyTimestamp && !applyGpsWatermark && !applyFilter && !applyAutoEnhance && !applyMirror) {
-      await File(sourcePath).copy(destPath);
+      await srcFile.copy(destPath);
       return;
     }
 
     ui.Image? image;
     ui.Image? outputImage;
     try {
-      final bytes = await File(sourcePath).readAsBytes(); // Đọc file ảnh
+      final bytes = await srcFile.readAsBytes(); // Đọc file ảnh
+      if (bytes.isEmpty) {
+        throw Exception('File ảnh gốc từ camera bị rỗng.');
+      }
       final codec = await ui.instantiateImageCodec(bytes); // Decode ảnh
       final frame = await codec.getNextFrame(); // Lấy frame đầu tiên
       image = frame.image; // Lấy image object
@@ -1428,11 +1588,23 @@ class _CameraScreenState extends State<CameraScreen>
       // Xóa file tạm thời trong cache của camera để ngăn rác bộ nhớ
       try { File(xFile.path).deleteSync(); } catch (_) {}
 
-      // Ghi EXIF metadata ngầm (Fire-and-forget) không làm chậm UI/Preview
-      unawaited(_writeExifMetadata(filePath));
+      // Ghi EXIF metadata trước khi mở PreviewScreen để tránh xung đột đọc/ghi file cùng lúc
+      await _writeExifMetadata(filePath);
 
       // Đồng bộ file vào Album/Gallery hệ thống
       unawaited(_scanMediaFile(filePath));
+
+      final savedFile = File(filePath);
+      if (!savedFile.existsSync() || savedFile.lengthSync() == 0) {
+        setState(() => _isTakingPhoto = false);
+        if (mounted) {
+          _showSnackbar(
+            '❌ Không thể hiển thị ảnh preview: File ảnh bị rỗng hoặc lỗi phần cứng camera.',
+            Colors.red,
+          );
+        }
+        return;
+      }
 
       setState(() { _isTakingPhoto = false; _lastSavedPath = filePath; _lastSavedIsVideo = false; });
       if (mounted) {
@@ -1446,7 +1618,10 @@ class _CameraScreenState extends State<CameraScreen>
       setState(() => _isTakingPhoto = false);
       debugPrint('Take photo error: $e');
       if (mounted) {
-        _showSnackbar('❌ Lỗi khi lưu ảnh: $e', Colors.red);
+        final msg = e is CameraException
+            ? '❌ Lỗi phần cứng camera khi chụp ảnh: ${_formatCameraHardwareError(e)}'
+            : '❌ Lỗi khi chụp/lưu ảnh: $e';
+        _showSnackbar(msg, Colors.red);
       }
     }
   }
@@ -1933,18 +2108,24 @@ class _CameraScreenState extends State<CameraScreen>
   }
 
   /// Mở màn hình xem ảnh/video
-  void _openPreview(String filePath, bool isVideo) {
-    Navigator.push(context, MaterialPageRoute(
+  Future<void> _openPreview(String filePath, bool isVideo) async {
+    await Navigator.push(context, MaterialPageRoute(
       builder: (_) => PreviewScreen(filePath: filePath, isVideo: isVideo),
     ));
+    if (!mounted) return;
+    // Nếu camera bị mất kết nối hoặc lỗi phần cứng khi quay lại từ PreviewScreen, tự động khởi tạo lại
+    if (_controller == null || !_controller!.value.isInitialized || _controller!.value.hasError) {
+      setState(() => _isInitializing = true);
+      await _initCamera();
+    }
   }
 
   /// Hiển thị thông báo SnackBar
-  void _showSnackbar(String msg, Color color) {
+  void _showSnackbar(String msg, Color color, {Duration duration = const Duration(seconds: 2)}) {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
       content: Text(msg),
       backgroundColor: color,
-      duration: const Duration(seconds: 2),
+      duration: duration,
     ));
   }
 
@@ -2381,11 +2562,55 @@ class _CameraScreenState extends State<CameraScreen>
     if (_isInitializing) {
       return const Center(child: CircularProgressIndicator(color: Color(0xFFFFD700)));
     }
-    if (_controller == null || !_controller!.value.isInitialized) {
-      return const Center(
-        child: Text('Không thể khởi động camera.\nKiểm tra quyền truy cập.',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: Colors.white70)),
+    if (_cameraError != null ||
+        _controller == null ||
+        !_controller!.value.isInitialized ||
+        _controller!.value.hasError) {
+      final reason = _cameraError ??
+          _controller?.value.errorDescription ??
+          'Không thể kết nối phần cứng camera hoặc chưa được cấp quyền truy cập.';
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.videocam_off_outlined, color: Colors.redAccent, size: 52),
+              const SizedBox(height: 12),
+              const Text(
+                'Không thể hiển thị ảnh preview từ camera',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                reason,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white70, fontSize: 13),
+              ),
+              const SizedBox(height: 16),
+              ElevatedButton.icon(
+                onPressed: () {
+                  setState(() {
+                    _isInitializing = true;
+                    _cameraError = null;
+                  });
+                  _initCamera();
+                },
+                icon: const Icon(Icons.refresh),
+                label: const Text('Thử khởi động lại camera'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFFFFD700),
+                  foregroundColor: Colors.black,
+                ),
+              ),
+            ],
+          ),
+        ),
       );
     }
     return Stack(

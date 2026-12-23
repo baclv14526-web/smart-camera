@@ -1,6 +1,8 @@
 package com.example.camera_app
 
 import android.media.MediaScannerConnection
+import android.os.Environment
+import android.os.StatFs
 import androidx.exifinterface.media.ExifInterface
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -39,6 +41,29 @@ class MainActivity: FlutterActivity() {
                         "brand" to android.os.Build.BRAND
                     )
                     result.success(info)
+                }
+                // Kiểm tra dung lượng bộ nhớ trống / tổng dung lượng của bộ nhớ trong hoặc thẻ SD/MicroSD
+                "getStorageSpace" -> {
+                    try {
+                        val targetPath = call.argument<String>("path")
+                        val dir = if (!targetPath.isNullOrEmpty() && File(targetPath).exists()) {
+                            File(targetPath)
+                        } else {
+                            Environment.getDataDirectory()
+                        }
+                        val stat = StatFs(dir.absolutePath)
+                        val availableBytes = stat.availableBytes
+                        val totalBytes = stat.totalBytes
+                        result.success(
+                            mapOf(
+                                "availableBytes" to availableBytes,
+                                "totalBytes" to totalBytes,
+                                "path" to dir.absolutePath
+                            )
+                        )
+                    } catch (e: Exception) {
+                        result.error("STORAGE_STAT_ERROR", "Không thể kiểm tra dung lượng bộ nhớ: ${e.message}", null)
+                    }
                 }
                 // Ghi GPS tọa độ vào EXIF bằng ExifInterface.setLatLong() chuẩn Android
                 // Google Photos sẽ đọc được vị trí từ field này
