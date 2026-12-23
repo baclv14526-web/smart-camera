@@ -81,6 +81,17 @@ class _CameraScreenState extends State<CameraScreen>
   Timer? _autoIntervalWaitTimer; // Timer chờ đến mốc 20 giây tiếp theo
   Completer<void>? _autoIntervalWait; // Hoàn tất sớm khi người dùng dừng phiên
 
+  // ── Tự động chụp ảnh / quay video liên hoàn (10s chờ -> 10 ảnh hoặc 2 phút video -> lặp lại) ──
+  static const int _autoCycleDelaySeconds = 10; // Thời gian đếm ngược trước khi bắt đầu & giữa các chu kỳ
+  static const int _autoCyclePhotoCount = 10;   // Số ảnh chụp liên tiếp mỗi chu kỳ
+  static const int _autoCycleVideoSeconds = 120; // Thời lượng quay video mỗi chu kỳ (2 phút)
+  bool _autoCycleEnabled = false;       // Nút gạt bật/tắt trong Cài đặt
+  bool _isAutoCycleCountingDown = false; // Đang đếm ngược 10 giây
+  int _autoCycleCountdown = 0;          // Số giây đếm ngược còn lại
+  bool _isAutoCycleRunning = false;     // Đang thực hiện chụp 10 ảnh hoặc quay 2 phút
+  Timer? _autoCycleTimer;               // Timer đếm ngược 10 giây
+  Timer? _autoCycleVideoStopTimer;      // Timer dừng quay video sau 2 phút
+
   // ── Thời lượng quay video ───────────────────────────────────────────────────────────
   final List<String> _videoDurationOptions = [
     'Tắt', '15s', '30s', '1 phút', '3 phút', '5 phút', '10 phút',
@@ -211,6 +222,9 @@ class _CameraScreenState extends State<CameraScreen>
   late Animation<double> _focusOpacityAnim;
   Timer? _focusHideTimer; // Timer ẩn vòng tròn lấy nét sau 1.5s
 
+  Future<void>? _prefsLoadedFuture; // Đảm bảo tải xong cấu hình trước khi khởi tạo camera
+  Timer? _zoomSaveTimer; // Debounce lưu mức zoom khi người dùng pinch zoom
+
   // ── Lifecycle methods ────────────────────────────────────────────────────────────────────
   @override
   void initState() {
@@ -233,7 +247,7 @@ class _CameraScreenState extends State<CameraScreen>
       if (mounted) setState(() {});
     });
     _fetchDeviceInfo(); // Lấy thông tin thiết bị thực tế để ghi Make & Model vào EXIF
-    _loadSavedPreferences(); // Khôi phục các cài đặt đã lưu của người dùng
+    _prefsLoadedFuture = _loadSavedPreferences(); // Khôi phục các cài đặt đã lưu của người dùng
     _requestPermissions(); // Yêu cầu quyền truy cập camera, microphone, storage
     _detectSdCard(); // Phát hiện thẻ SD card
     // Khởi động GPS stream sau khi đã xin quyền location (gọi sau _requestPermissions)
@@ -246,6 +260,7 @@ class _CameraScreenState extends State<CameraScreen>
     if (_controller == null || !_controller!.value.isInitialized) return;
     if (state == AppLifecycleState.inactive) {
       _stopAutoIntervalCapture();
+      _pauseAutoCycle();
       _controller?.dispose(); // Khi app vào background, giải phóng camera
     } else if (state == AppLifecycleState.resumed) {
       _initCamera(); // Khi app trở lại foreground, khởi tạo lại camera
@@ -257,6 +272,9 @@ class _CameraScreenState extends State<CameraScreen>
     WidgetsBinding.instance.removeObserver(this); // Hủy đăng ký observer
     _photoCountdownTimer?.cancel(); // Hủy timer đếm ngược
     _autoIntervalWaitTimer?.cancel();
+    _autoCycleTimer?.cancel();
+    _autoCycleVideoStopTimer?.cancel();
+    _zoomSaveTimer?.cancel();
     _recordingTimer?.cancel(); // Hủy timer đếm thời gian quay
     _autoStopTimer?.cancel(); // Hủy timer tự động dừng
     _focusHideTimer?.cancel(); // Hủy timer focus ring
@@ -312,12 +330,46 @@ class _CameraScreenState extends State<CameraScreen>
         _burstCount = prefs.getInt('pref_burst_count') ?? _burstCount;
         // Auto Interval
         _autoIntervalEnabled = prefs.getBool('pref_auto_interval') ?? _autoIntervalEnabled;
+        // Chế độ tự động chụp 10 ảnh / quay 2 phút liên hoàn
+        _autoCycleEnabled = prefs.getBool('pref_auto_cycle_enabled') ?? _autoCycleEnabled;
         // Độ phân giải camera (HD / Full HD)
         final resolutionKey = prefs.getString('pref_resolution');
         if (resolutionKey == 'high') {
           _resolution = ResolutionPreset.high; // HD 720p
         } else if (resolutionKey == 'veryHigh') {
           _resolution = ResolutionPreset.veryHigh; // Full HD 1080p
+        }
+        // Camera trước / sau
+        final isFront = prefs.getBool('pref_is_front_camera');
+        if (isFront != null && widget.cameras.isNotEmpty) {
+          final targetDirection = isFront
+              ? CameraLensDirection.front
+              : CameraLensDirection.back;
+          final idx = widget.cameras.indexWhere(
+            (cam) => cam.lensDirection == targetDirection,
+          );
+          if (idx != -1) {
+            _cameraIndex = idx;
+          } else if (isFront && widget.cameras.length > 1) {
+            _cameraIndex = 1;
+          } else {
+            _cameraIndex = 0;
+          }
+        }
+        // Chế độ chụp ảnh / quay video
+        final modeIdx = prefs.getInt('pref_camera_mode');
+        if (modeIdx != null && modeIdx >= 0 && modeIdx < CameraMode.values.length) {
+          _mode = CameraMode.values[modeIdx];
+        }
+        // Chế độ Flash
+        final flashIdx = prefs.getInt('pref_flash_mode');
+        if (flashIdx != null && flashIdx >= 0 && flashIdx < FlashMode.values.length) {
+          _flashMode = FlashMode.values[flashIdx];
+        }
+        // Mức Zoom
+        final savedZoom = prefs.getDouble('pref_zoom_level');
+        if (savedZoom != null && savedZoom > 0) {
+          _currentZoom = savedZoom;
         }
       });
     } catch (e) {
@@ -460,6 +512,9 @@ class _CameraScreenState extends State<CameraScreen>
     final micOk = await Permission.microphone.isGranted;
 
     if (camOk && micOk) {
+      if (_prefsLoadedFuture != null) {
+        await _prefsLoadedFuture; // Đảm bảo khôi phục toàn bộ cấu hình trước khi khởi tạo camera
+      }
       _initCamera(); // Nếu có đủ quyền, khởi tạo camera
       _detectSdCard(); // Phát hiện SD card
       // Khởi động GPS sau khi đã xin quyền location
@@ -740,15 +795,19 @@ class _CameraScreenState extends State<CameraScreen>
 
     try {
       await controller.initialize(); // Khởi tạo camera
-      await controller.setFlashMode(_flashMode); // Đặt chế độ flash
+      try {
+        await controller.setFlashMode(_flashMode); // Đặt chế độ flash
+      } catch (e) {
+        debugPrint('Set flash mode error: $e');
+      }
 
-      // Query khả năng zoom của hardware (Mặc định 1x)
+      // Query khả năng zoom của hardware (giữ nguyên mức zoom đã chọn nếu hợp lệ)
       try {
         final minZ = await controller.getMinZoomLevel(); // Zoom tối thiểu hardware
         final maxZ = await controller.getMaxZoomLevel(); // Zoom tối đa hardware
         _minAvailableZoom = minZ;
         _maxAvailableZoom = maxZ.clamp(1.0, 10.0); // Giới hạn tối đa 10x
-        _currentZoom = 1.0.clamp(minZ, _maxAvailableZoom); // Reset về 1x
+        _currentZoom = _currentZoom.clamp(minZ, _maxAvailableZoom);
         await controller.setZoomLevel(_currentZoom);
       } catch (e) {
         debugPrint('Zoom level query error: $e');
@@ -763,10 +822,22 @@ class _CameraScreenState extends State<CameraScreen>
         debugPrint('Auto focus/exposure init error: $e');
       }
 
-      if (mounted) setState(() => _isInitializing = false);
+      if (mounted) {
+        setState(() => _isInitializing = false);
+        // Nếu chế độ tự động chụp/quay liên hoàn đang bật, bắt đầu đếm ngược 10 giây
+        if (_autoCycleEnabled && !_isRecording && !_isBursting) {
+          _startAutoCycleCountdown();
+        }
+      }
     } on CameraException catch (e) {
       debugPrint('Camera init error: $e');
-      if (mounted) setState(() => _isInitializing = false);
+      if (mounted) {
+        setState(() => _isInitializing = false);
+        // Nếu chế độ tự động chụp/quay liên hoàn đang bật, bắt đầu đếm ngược 10 giây
+        if (_autoCycleEnabled && !_isRecording && !_isBursting) {
+          _startAutoCycleCountdown();
+        }
+      }
     }
   }
 
@@ -821,6 +892,10 @@ class _CameraScreenState extends State<CameraScreen>
     if (_controller == null || !_controller!.value.isInitialized) return;
     final targetZoom = zoom.clamp(_minAvailableZoom, _maxAvailableZoom); // Giới hạn zoom
     setState(() => _currentZoom = zoom);
+    _zoomSaveTimer?.cancel();
+    _zoomSaveTimer = Timer(const Duration(milliseconds: 300), () {
+      _savePreference('pref_zoom_level', targetZoom);
+    });
     try {
       await _controller!.setZoomLevel(targetZoom); // Áp dụng zoom
     } catch (e) {
@@ -832,6 +907,7 @@ class _CameraScreenState extends State<CameraScreen>
   /// Chuyển giữa camera sau và camera trước
   Future<void> _switchCamera() async {
     if (_isAutoIntervalCapturing) _stopAutoIntervalCapture();
+    _pauseAutoCycle();
     if (widget.cameras.length < 2) return; // Cần ít nhất 2 camera
     final nextIndex = _cameraIndex == 0 ? 1 : 0; // Toggle index
     final nextIsFront = nextIndex < widget.cameras.length &&
@@ -840,6 +916,7 @@ class _CameraScreenState extends State<CameraScreen>
       _cameraIndex = nextIndex;
       _isInitializing = true;
     });
+    unawaited(_savePreference('pref_is_front_camera', nextIsFront));
     await _initCamera(); // Khởi tạo lại camera mới
   }
 
@@ -903,6 +980,7 @@ class _CameraScreenState extends State<CameraScreen>
       final modes = [FlashMode.off, FlashMode.auto, FlashMode.always];
       final next = modes[(modes.indexOf(_flashMode) + 1) % modes.length];
       setState(() => _flashMode = next);
+      _savePreference('pref_flash_mode', next.index);
       _controller?.setFlashMode(next);
     } else {
       // Chế độ video: Tắt → Torch (đèn pin) → Tắt
@@ -910,6 +988,7 @@ class _CameraScreenState extends State<CameraScreen>
           ? FlashMode.off
           : FlashMode.torch;
       setState(() => _flashMode = next);
+      _savePreference('pref_flash_mode', next.index);
       _controller?.setFlashMode(next);
     }
   }
@@ -1374,7 +1453,7 @@ class _CameraScreenState extends State<CameraScreen>
 
   // ── Chụp liên tiếp (Burst mode) ────────────────────────────────────────────────────────────
   /// Chụp nhiều ảnh liên tiếp với khoảng cách 300ms giữa các frame
-  Future<void> _takeBurstPhotos(int count) async {
+  Future<void> _takeBurstPhotos(int count, {bool stopWhenAutoCycleDisabled = false}) async {
     if (_controller == null || !_controller!.value.isInitialized) return;
     setState(() {
       _isBursting = true;
@@ -1386,6 +1465,7 @@ class _CameraScreenState extends State<CameraScreen>
     int saved = 0;
     for (int i = 0; i < count; i++) {
       if (!mounted || _controller == null) break;
+      if (stopWhenAutoCycleDisabled && !_autoCycleEnabled) break;
       try {
         setState(() { _isTakingPhoto = true; _burstProgress = i + 1; }); // Cập nhật tiến trình
         await _captureSound.playCaptureSound();
@@ -1539,14 +1619,120 @@ class _CameraScreenState extends State<CameraScreen>
     setState(() => _isAutoIntervalCapturing = false);
   }
 
+  // ── Tự động chụp 10 ảnh / quay 2 phút liên hoàn (10s chờ -> thực hiện -> 10s chờ -> lặp lại) ──
+  /// Bắt đầu đếm ngược 10 giây trước khi thực hiện chụp 10 ảnh hoặc quay video 2 phút
+  void _startAutoCycleCountdown() {
+    if (!_autoCycleEnabled || !mounted) return;
+    if (_controller == null || !_controller!.value.isInitialized || _isInitializing) return;
+    if (_isRecording || _isBursting || _isAutoIntervalCapturing || _isAutoCycleRunning) return;
+
+    _autoCycleTimer?.cancel();
+    setState(() {
+      _isAutoCycleCountingDown = true;
+      _autoCycleCountdown = _autoCycleDelaySeconds;
+    });
+
+    _autoCycleTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted || !_autoCycleEnabled) {
+        timer.cancel();
+        if (mounted) {
+          setState(() {
+            _isAutoCycleCountingDown = false;
+            _autoCycleCountdown = 0;
+          });
+        }
+        return;
+      }
+      if (_autoCycleCountdown > 1) {
+        setState(() => _autoCycleCountdown--);
+      } else {
+        timer.cancel();
+        setState(() {
+          _isAutoCycleCountingDown = false;
+          _autoCycleCountdown = 0;
+        });
+        _executeAutoCycleAction();
+      }
+    });
+  }
+
+  /// Thực thi hành động theo chế độ hiện tại: chụp 10 ảnh liên tiếp hoặc quay video 2 phút
+  Future<void> _executeAutoCycleAction() async {
+    if (!_autoCycleEnabled || !mounted) return;
+    if (_controller == null || !_controller!.value.isInitialized || _isInitializing) return;
+
+    setState(() => _isAutoCycleRunning = true);
+
+    if (_mode == CameraMode.photo) {
+      await _takeBurstPhotos(_autoCyclePhotoCount, stopWhenAutoCycleDisabled: true);
+      if (!mounted) return;
+      setState(() => _isAutoCycleRunning = false);
+      // Nếu chế độ vẫn bật, đếm ngược 10 giây rồi chụp tiếp
+      if (_autoCycleEnabled) {
+        _startAutoCycleCountdown();
+      }
+    } else {
+      await _startRecording(autoCycleLimitSeconds: _autoCycleVideoSeconds);
+    }
+  }
+
+  /// Tạm dừng chu kỳ tự động (khi app vào background hoặc chuyển camera/chế độ) nhưng giữ nguyên cài đặt
+  void _pauseAutoCycle() {
+    _autoCycleTimer?.cancel();
+    _autoCycleTimer = null;
+    _autoCycleVideoStopTimer?.cancel();
+    _autoCycleVideoStopTimer = null;
+    if (mounted) {
+      setState(() {
+        _isAutoCycleCountingDown = false;
+        _autoCycleCountdown = 0;
+        _isAutoCycleRunning = false;
+      });
+    }
+  }
+
+  /// Dừng và tắt hẳn chế độ tự động chụp / quay liên hoàn
+  Future<void> _stopAutoCycle({bool disablePreference = true}) async {
+    _autoCycleTimer?.cancel();
+    _autoCycleTimer = null;
+    _autoCycleVideoStopTimer?.cancel();
+    _autoCycleVideoStopTimer = null;
+    final wasRecordingCycle = _isRecording && _isAutoCycleRunning;
+    if (mounted) {
+      setState(() {
+        if (disablePreference) _autoCycleEnabled = false;
+        _isAutoCycleCountingDown = false;
+        _autoCycleCountdown = 0;
+        _isAutoCycleRunning = false;
+      });
+    }
+    if (disablePreference) {
+      unawaited(_savePreference('pref_auto_cycle_enabled', false));
+    }
+    if (wasRecordingCycle) {
+      await _stopRecording(openPreviewAfter: false);
+    }
+  }
+
   // ── Quay video ───────────────────────────────────────────────────────────
   /// Xử lý nút quay video: bắt đầu hoặc dừng
   Future<void> _handleVideoButton() async {
-    _isRecording ? await _stopRecording() : await _startRecording();
+    if (_isRecording) {
+      if (_isAutoCycleRunning) {
+        await _stopAutoCycle(disablePreference: true);
+        if (mounted) {
+          _showSnackbar('Đã dừng chế độ tự động quay', Colors.orange);
+        }
+      } else {
+        await _stopRecording();
+      }
+    } else {
+      await _startRecording();
+    }
   }
 
   /// Bắt đầu quay video
-  Future<void> _startRecording() async {
+  Future<void> _startRecording({int? autoCycleLimitSeconds}) async {
     if (_controller == null || !_controller!.value.isInitialized) return;
     try {
       await _captureSound.playCaptureSound();
@@ -1556,22 +1742,41 @@ class _CameraScreenState extends State<CameraScreen>
       _recordingTimer = Timer.periodic(const Duration(seconds: 1), (_) {
         setState(() => _recordingElapsed++); // Đếm thời gian quay
       });
-      final limit = _videoDurationSeconds(_selectedVideoDuration);
-      if (limit > 0) {
-        _autoStopTimer = Timer(Duration(seconds: limit), () {
-          if (_isRecording) _stopRecording(); // Tự động dừng sau thời gian limit
+      if (autoCycleLimitSeconds != null) {
+        _autoCycleVideoStopTimer?.cancel();
+        _autoCycleVideoStopTimer = Timer(Duration(seconds: autoCycleLimitSeconds), () async {
+          if (_isRecording) {
+            await _stopRecording(openPreviewAfter: false);
+            if (!mounted) return;
+            setState(() => _isAutoCycleRunning = false);
+            // Nếu không dừng hoặc tắt chế độ thì đếm ngược 10 giây rồi quay tiếp
+            if (_autoCycleEnabled) {
+              _startAutoCycleCountdown();
+            }
+          }
         });
+      } else {
+        final limit = _videoDurationSeconds(_selectedVideoDuration);
+        if (limit > 0) {
+          _autoStopTimer = Timer(Duration(seconds: limit), () {
+            if (_isRecording) _stopRecording(); // Tự động dừng sau thời gian limit
+          });
+        }
       }
     } on CameraException catch (e) {
       debugPrint('Start recording error: $e');
+      if (autoCycleLimitSeconds != null && mounted) {
+        setState(() => _isAutoCycleRunning = false);
+      }
     }
   }
 
   /// Dừng quay video và lưu file
-  Future<void> _stopRecording() async {
+  Future<void> _stopRecording({bool openPreviewAfter = true}) async {
     if (_controller == null || !_isRecording) return;
     _recordingTimer?.cancel();
     _autoStopTimer?.cancel();
+    _autoCycleVideoStopTimer?.cancel();
 
     // Đánh dấu không đang quay ngay để UI cập nhật và tránh dừng 2 lần
     setState(() { _isRecording = false; _recordingElapsed = 0; });
@@ -1642,7 +1847,9 @@ class _CameraScreenState extends State<CameraScreen>
         setState(() { _lastSavedPath = destPath; _lastSavedIsVideo = true; });
         final locText = _storageLocation == StorageLocation.sdcard ? 'thẻ nhớ SD' : 'điện thoại';
         _showSnackbar('✅ Đã lưu video vào $locText', Colors.green);
-        _openPreview(destPath, true); // Mở màn hình xem video
+        if (openPreviewAfter) {
+          _openPreview(destPath, true); // Mở màn hình xem video
+        }
       }
     } catch (e) {
       debugPrint('Save video error: $e');
@@ -2292,6 +2499,76 @@ class _CameraScreenState extends State<CameraScreen>
           ),
         ),
 
+      // Overlay trạng thái tự động chụp 10 ảnh / quay 2 phút liên hoàn
+      if (_autoCycleEnabled && (_isAutoCycleCountingDown || _isAutoCycleRunning))
+        Positioned(
+          top: 12,
+          left: 12,
+          right: 12,
+          child: Center(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                color: Colors.black.withAlpha(205),
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(
+                  color: _isAutoCycleRunning ? Colors.redAccent : const Color(0xFFFFD700),
+                  width: 1.2,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    _isAutoCycleCountingDown
+                        ? Icons.hourglass_bottom
+                        : (_mode == CameraMode.photo ? Icons.burst_mode : Icons.videocam),
+                    color: _isAutoCycleRunning ? Colors.redAccent : const Color(0xFFFFD700),
+                    size: 18,
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      _isAutoCycleCountingDown
+                          ? (_mode == CameraMode.photo
+                              ? 'Tự động chụp 10 tấm sau ${_autoCycleCountdown}s'
+                              : 'Tự động quay 2 phút sau ${_autoCycleCountdown}s')
+                          : (_mode == CameraMode.photo
+                              ? 'Tự động chụp: $_burstProgress / $_autoCyclePhotoCount tấm'
+                              : 'Tự động quay: ${_formatDuration(_recordingElapsed)} / 02:00'),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  GestureDetector(
+                    onTap: () => _stopAutoCycle(disablePreference: true),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: Colors.red.withAlpha(220),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: const Text(
+                        'Tắt',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+
       if (_isAutoIntervalCapturing)
         Positioned(
           bottom: 16, left: 0, right: 0,
@@ -2722,6 +2999,9 @@ class _CameraScreenState extends State<CameraScreen>
                   _savePreference('pref_storage_location', loc.index);
                 }),
               ),
+              const SizedBox(height: 18),
+              // Nút gạt chế độ tự động chụp 10 tấm / quay video 2 phút liên hoàn
+              _buildAutoCycleSettingsToggle(),
               const SizedBox(height: 8),
             ],
           ),
@@ -2804,21 +3084,93 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
+  /// Nút gạt bật/tắt chế độ tự động chụp 10 ảnh / quay video 2 phút liên hoàn trong Cài đặt
+  Widget _buildAutoCycleSettingsToggle() {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: _autoCycleEnabled
+            ? const Color(0xFFFFD700).withAlpha(26)
+            : const Color(0xFF232327),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: _autoCycleEnabled ? const Color(0xFFFFD700) : const Color(0xFF38383E),
+          width: 1,
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.autorenew,
+            size: 20,
+            color: _autoCycleEnabled ? const Color(0xFFFFD700) : Colors.white70,
+          ),
+          const SizedBox(width: 10),
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'TỰ ĐỘNG CHỤP / QUAY LIÊN HOÀN',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.5,
+                  ),
+                ),
+                SizedBox(height: 3),
+                Text(
+                  'Đếm ngược 10s → Chụp 10 tấm (hoặc quay 2 phút) → Đếm ngược 10s → Lặp lại.',
+                  style: TextStyle(color: Colors.white54, fontSize: 11),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Switch(
+            value: _autoCycleEnabled,
+            activeColor: const Color(0xFFFFD700),
+            onChanged: (enabled) {
+              if (enabled) {
+                setState(() => _autoCycleEnabled = true);
+                _savePreference('pref_auto_cycle_enabled', true);
+                _startAutoCycleCountdown();
+              } else {
+                _stopAutoCycle(disablePreference: true);
+              }
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
   /// Selector chế độ ảnh/video
   Widget _buildModeSelector() {
     return Row(mainAxisAlignment: MainAxisAlignment.center, children: [
       _ModeButton(
         label: '📷  ẢNH',
         isSelected: _mode == CameraMode.photo,
-        onTap: () => setState(() { _mode = CameraMode.photo; _showSettings = false; }),
+        onTap: () {
+          if (_isRecording || _mode == CameraMode.photo) return;
+          _pauseAutoCycle();
+          setState(() { _mode = CameraMode.photo; _showSettings = false; });
+          _savePreference('pref_camera_mode', CameraMode.photo.index);
+          if (_autoCycleEnabled) _startAutoCycleCountdown();
+        },
       ),
       const SizedBox(width: 8),
       _ModeButton(
         label: '🎬  VIDEO',
         isSelected: _mode == CameraMode.video,
         onTap: () {
+          if (_isRecording || _mode == CameraMode.video) return;
           if (_isAutoIntervalCapturing) _stopAutoIntervalCapture();
+          _pauseAutoCycle();
           setState(() { _mode = CameraMode.video; _showSettings = false; });
+          _savePreference('pref_camera_mode', CameraMode.video.index);
+          if (_autoCycleEnabled) _startAutoCycleCountdown();
         },
       ),
     ]);
