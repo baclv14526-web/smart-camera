@@ -20,10 +20,14 @@ subprojects {
         if (!project.android.hasProperty("namespace") || project.android.namespace == null) {
             project.android.namespace = project.group
         }
-        project.afterEvaluate {
-            def appCompileSdk = rootProject.project(":app").android.compileSdk ?: 36
-            if (project.android.compileSdk == null || project.android.compileSdk < appCompileSdk) {
-                project.android.compileSdk = appCompileSdk
+        // Dùng androidComponents.finalizeDsl (AGP 8+/9+) để nâng compileSdk sau khi plugin
+        // tự cấu hình (như file_picker=34) và trước khi AGP khóa compileSdk để tạo variant
+        project.androidComponents {
+            finalizeDsl { extension ->
+                def appCompileSdk = rootProject.project(":app").android.compileSdk ?: 36
+                if (extension.compileSdk == null || extension.compileSdk < appCompileSdk) {
+                    extension.compileSdk = appCompileSdk
+                }
             }
         }
     }
