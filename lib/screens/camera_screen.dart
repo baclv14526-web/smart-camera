@@ -13,6 +13,7 @@ import 'package:wakelock_plus/wakelock_plus.dart'; // Giữ màn hình không t�
 import '../widgets/timer_selector.dart'; // Widget chọn timer
 import '../widgets/quality_selector.dart'; // Widget chọn chất lượng
 import '../widgets/storage_selector.dart'; // Widget chọn bộ nhớ
+import '../widgets/storage_status_popup.dart'; // Popup thông báo dung lượng bộ nhớ hiện đại
 import '../widgets/timestamp_selector.dart'; // Widget chọn timestamp
 import '../widgets/gps_watermark_selector.dart'; // Widget chọn GPS watermark
 import '../widgets/auto_enhance_selector.dart'; // Widget chọn Tự động cân bằng màu & ánh sáng
@@ -562,7 +563,7 @@ class _CameraScreenState extends State<CameraScreen>
 
       if (!mounted) return;
 
-      // 4. Đánh giá dung lượng và hiển thị thông báo rõ ràng
+      // 4. Đánh giá dung lượng và hiển thị popup bo góc hiện đại
       final usingSd = _storageLocation == StorageLocation.sdcard && sdSpace != null;
       final activeSpace = usingSd ? sdSpace : internalSpace;
       final activeLabel = usingSd ? 'thẻ nhớ SD/MicroSD' : 'bộ nhớ máy';
@@ -571,30 +572,53 @@ class _CameraScreenState extends State<CameraScreen>
         final machineFree = internalSpace != null
             ? _formatStorageBytes(internalSpace.availableBytes)
             : 'không rõ';
-        _showSnackbar(
-          '⚠️ Không thể truy cập thẻ SD/MicroSD, đã chuyển về bộ nhớ máy (còn $machineFree).',
-          Colors.orange,
-          duration: const Duration(seconds: 4),
+        unawaited(
+          showStorageStatusPopup(
+            context: context,
+            level: StoragePopupLevel.fallback,
+            title: 'Đã chuyển về bộ nhớ máy',
+            message:
+                'Không thể truy cập thẻ SD/MicroSD. Ứng dụng đã tự động chuyển vị trí lưu về bộ nhớ máy (còn $machineFree trống).',
+            internalAvailableBytes: internalSpace?.availableBytes,
+            internalTotalBytes: internalSpace?.totalBytes,
+            sdAvailableBytes: sdSpace?.availableBytes,
+            sdTotalBytes: sdSpace?.totalBytes,
+            usingSdCard: false,
+          ),
         );
         return;
       }
 
       if (activeSpace != null && activeSpace.availableBytes < _lowStorageThresholdBytes) {
         final freeStr = _formatStorageBytes(activeSpace.availableBytes);
-        _showSnackbar(
-          '⚠️ Thiếu bộ nhớ cần chú ý! $activeLabel chỉ còn $freeStr trống. Hãy dọn dẹp để tránh lỗi khi chụp/quay.',
-          Colors.deepOrange,
-          duration: const Duration(seconds: 5),
+        unawaited(
+          showStorageStatusPopup(
+            context: context,
+            level: StoragePopupLevel.warning,
+            title: 'Thiếu bộ nhớ cần chú ý',
+            message:
+                'Bộ nhớ $activeLabel chỉ còn $freeStr trống. Hãy giải phóng dung lượng để tránh lỗi khi chụp ảnh hoặc quay video.',
+            internalAvailableBytes: internalSpace?.availableBytes,
+            internalTotalBytes: internalSpace?.totalBytes,
+            sdAvailableBytes: sdSpace?.availableBytes,
+            sdTotalBytes: sdSpace?.totalBytes,
+            usingSdCard: usingSd,
+          ),
         );
       } else if (internalSpace != null) {
-        final phoneStr = _formatStorageBytes(internalSpace.availableBytes);
-        final sdStr = sdSpace != null
-            ? ' · SD còn ${_formatStorageBytes(sdSpace.availableBytes)}'
-            : '';
-        _showSnackbar(
-          '✅ Đủ bộ nhớ để hoạt động tốt (Máy còn $phoneStr$sdStr)',
-          Colors.green,
-          duration: const Duration(seconds: 3),
+        unawaited(
+          showStorageStatusPopup(
+            context: context,
+            level: StoragePopupLevel.ok,
+            title: 'Bộ nhớ sẵn sàng',
+            message: 'Đủ bộ nhớ để hoạt động tốt. Thư mục lưu ảnh và video đã được chuẩn bị.',
+            internalAvailableBytes: internalSpace.availableBytes,
+            internalTotalBytes: internalSpace.totalBytes,
+            sdAvailableBytes: sdSpace?.availableBytes,
+            sdTotalBytes: sdSpace?.totalBytes,
+            usingSdCard: usingSd,
+            autoDismissDuration: const Duration(seconds: 4),
+          ),
         );
       }
     } catch (e) {
